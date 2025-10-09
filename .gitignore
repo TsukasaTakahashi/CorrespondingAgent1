@@ -40,6 +40,10 @@ build/
 # Local data files
 properties_data.json
 
+# Environment variables
+.env
+.env.local
+
 # IDE
 .vscode/
 .idea/

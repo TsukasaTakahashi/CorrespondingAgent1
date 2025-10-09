@@ -9,12 +9,13 @@ from datetime import datetime
 import re
 from docx import Document
 import io
+from rag_agent import rag_agent
 
 app = FastAPI(title="SumaiAgent API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -44,6 +45,32 @@ def save_properties(properties):
 # Initialize properties storage
 properties_storage = load_properties()
 
+# Initialize RAG agent with OpenAI API key (if available)
+from dotenv import load_dotenv
+load_dotenv()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if OPENAI_API_KEY:
+    try:
+        from openai import OpenAI
+        rag_agent.openai_client = OpenAI(api_key=OPENAI_API_KEY)
+        print("OpenAI client initialized successfully")
+    except Exception as e:
+        print(f"OpenAI client initialization failed: {e}")
+        rag_agent.openai_client = None
+
+# Load existing properties into RAG system
+def init_rag_with_existing_properties():
+    for prop in properties_storage:
+        rag_agent.add_property_document(
+            property_id=prop["id"],
+            property_name=prop["property_name"],
+            content=prop["content"]
+        )
+
+# Initialize RAG with existing properties on startup
+init_rag_with_existing_properties()
+
 class Message(BaseModel):
     content: str
     selected_property_id: Optional[int] = None
@@ -59,75 +86,108 @@ def extract_property_info_from_text(text: str) -> dict:
     """Extract property name and address from text content"""
     property_info = {
         "property_name": "",
-        "address": ""
+        "address": "",
+        "property_type": ""
     }
 
     lines = text.split('\n')
+    full_text = ' '.join(lines)
 
+    # Extract property type
+    type_match = re.search(r'物件種別\s+[^\n]*?☑([^\s□]+)', full_text)
+    if type_match:
+        property_info["property_type"] = type_match.group(1).strip()
+
+    # Priority 1: Look for title line with location info
     for line in lines:
         line = line.strip()
-
-        # Look for title line with location info (first priority)
         if '—' in line and ('区' in line or '市' in line):
-            # Extract location from title
             parts = line.split('—')
             if len(parts) > 1:
                 location_part = parts[1].strip()
-                # Remove type info like ｜区分マンション（OC）
                 if '｜' in location_part:
                     location_part = location_part.split('｜')[0].strip()
                 if location_part:
                     property_info["property_name"] = location_part
-                    break  # Use first match and stop looking
+                    break
 
-    # If no title found, look for address (所在)
+    # Priority 2: Look for "物件所在地" in table format
+    if not property_info["property_name"]:
+        address_match = re.search(r'物件所在地\s+([^\n]+)', full_text)
+        if address_match:
+            address = address_match.group(1).strip()
+            property_info["address"] = address
+            # Extract city/ward from address
+            city_match = re.search(r'(.*?[都道府県].*?[区市町村])', address)
+            if city_match:
+                base_name = city_match.group(1)
+                # Add property type if available
+                if property_info["property_type"]:
+                    property_info["property_name"] = f"{base_name}・{property_info['property_type']}"
+                else:
+                    property_info["property_name"] = base_name
+            else:
+                property_info["property_name"] = address
+
+    # Priority 3: Look for old format "所在"
     if not property_info["property_name"]:
         for line in lines:
             line = line.strip()
             if line.startswith('所在'):
-                # Extract address after 所在
                 address_match = re.search(r'所在\s+(.+)', line)
                 if address_match:
                     address = address_match.group(1).strip()
                     property_info["address"] = address
-                    # Extract city/ward from address for property name
                     city_match = re.search(r'(.*?[都道府県].*?[区市町村])', address)
                     if city_match:
-                        property_info["property_name"] = city_match.group(1)
+                        base_name = city_match.group(1)
+                        if property_info["property_type"]:
+                            property_info["property_name"] = f"{base_name}・{property_info['property_type']}"
+                        else:
+                            property_info["property_name"] = base_name
                     else:
                         property_info["property_name"] = address
                     break
 
-    # If still no property name, look for building name (棟名・号室)
-    if not property_info["property_name"]:
-        for line in lines:
-            line = line.strip()
-            if line.startswith('棟名・号室'):
-                building_match = re.search(r'棟名・号室[／/]\S*\s+(.+)', line)
-                if building_match:
-                    building_name = building_match.group(1).strip()
-                    if building_name and building_name != "—":
-                        property_info["property_name"] = building_name
-                        break
-
     # Clean up property name
     if property_info["property_name"]:
-        # Remove extra whitespace and common suffixes
         property_info["property_name"] = re.sub(r'\s+', ' ', property_info["property_name"]).strip()
 
-    # Fallback: use generic name if no property info found
+    # Fallback
     if not property_info["property_name"]:
         property_info["property_name"] = "物件情報"
 
     return property_info
 
 def read_docx_content(file_content: bytes) -> str:
-    """Read content from Word document"""
+    """Read content from Word document including tables"""
     try:
         doc = Document(io.BytesIO(file_content))
         full_text = []
-        for paragraph in doc.paragraphs:
-            full_text.append(paragraph.text)
+
+        # Read paragraphs and tables in document order
+        for element in doc.element.body:
+            if element.tag.endswith('p'):  # Paragraph
+                para = None
+                for p in doc.paragraphs:
+                    if p._element == element:
+                        para = p
+                        break
+                if para and para.text.strip():
+                    full_text.append(para.text)
+
+            elif element.tag.endswith('tbl'):  # Table
+                table = None
+                for t in doc.tables:
+                    if t._element == element:
+                        table = t
+                        break
+                if table:
+                    for row in table.rows:
+                        row_text = '\t'.join(cell.text.strip() for cell in row.cells)
+                        if row_text.strip():
+                            full_text.append(row_text)
+
         return '\n'.join(full_text)
     except Exception as e:
         return f"Word文書の読み込みエラー: {str(e)}"
@@ -164,26 +224,36 @@ async def send_message(message: Message):
     if property_count == 0:
         response = "現在、物件情報が登録されていません。管理者にお問い合わせください。"
     else:
-        # Check if a specific property is selected for RAG search
-        if message.selected_property_id:
-            selected_property = next(
-                (p for p in properties_storage if p["id"] == message.selected_property_id),
-                None
+        try:
+            # Use RAG agent for intelligent responses
+            print(f"Processing query: '{message.content}' for property_id: {message.selected_property_id}")
+            print(f"RAG agent has {len(rag_agent.document_chunks)} chunks loaded")
+
+            response = rag_agent.query(
+                question=message.content,
+                property_id=message.selected_property_id
             )
-
-            if selected_property:
-                # Perform RAG-like search on the selected property
-                search_results = search_property_content(message.content, selected_property["content"])
-
-                if search_results:
-                    response = f"【{selected_property['property_name']}】について:\n\n{search_results}\n\n詳しい情報が必要でしたら、具体的にお聞きください。"
+            print(f"RAG response: {response[:100]}...")
+        except Exception as e:
+            print(f"RAG query error: {e}")
+            import traceback
+            traceback.print_exc()
+            # Fallback to simple response
+            if message.selected_property_id:
+                selected_property = next(
+                    (p for p in properties_storage if p["id"] == message.selected_property_id),
+                    None
+                )
+                if selected_property:
+                    search_results = search_property_content(message.content, selected_property["content"])
+                    if search_results:
+                        response = f"【{selected_property['property_name']}】について:\n\n{search_results}"
+                    else:
+                        response = f"【{selected_property['property_name']}】について、「{message.content}」に関する情報が見つかりませんでした。"
                 else:
-                    response = f"【{selected_property['property_name']}】について、「{message.content}」に関する情報が見つかりませんでした。別の質問をお試しください。"
+                    response = "選択された物件が見つかりません。"
             else:
-                response = "選択された物件が見つかりません。"
-        else:
-            # General response when no specific property is selected
-            response = f"登録されている{property_count}件の物件があります。特定の物件について詳しく知りたい場合は、物件を選択してください。質問内容: {message.content}"
+                response = f"登録されている{property_count}件の物件があります。特定の物件について詳しく知りたい場合は、物件を選択してください。"
 
     return {"response": response}
 
@@ -223,23 +293,59 @@ async def upload_file(file: UploadFile = File(...)):
 
     properties_storage.append(property_data)
 
+    # Add to RAG system
+    try:
+        print(f"Adding to RAG system: property_id={property_data['id']}, name='{property_name}', content_length={len(file_content)}")
+        rag_agent.add_property_document(
+            property_id=property_data["id"],
+            property_name=property_name,
+            content=file_content
+        )
+        print(f"Successfully added to RAG. Total chunks: {len(rag_agent.document_chunks)}")
+
+        # Test query right after upload
+        test_response = rag_agent.query("賃料", property_id=property_data["id"])
+        print(f"Test query response: {test_response[:100]}...")
+    except Exception as e:
+        print(f"Error adding to RAG system: {e}")
+        import traceback
+        traceback.print_exc()
+
     # Save to persistent storage
     save_properties(properties_storage)
 
     return {
         "filename": file.filename,
         "property_name": property_name,
-        "message": f"物件 '{property_name}' がアップロードされました",
+        "message": f"物件 '{property_name}' がアップロードされ、AIエージェントに登録されました",
         "property_id": property_data["id"]
     }
 
 @app.delete("/api/properties/{property_id}")
 async def delete_property(property_id: int):
     global properties_storage
+
+    # Find property before deletion for logging
+    property_to_delete = next((p for p in properties_storage if p["id"] == property_id), None)
+    if not property_to_delete:
+        return {"error": "物件が見つかりません"}, 404
+
+    print(f"Deleting property: {property_id} - {property_to_delete.get('property_name', 'Unknown')}")
+
+    # Remove from properties storage
     properties_storage = [p for p in properties_storage if p["id"] != property_id]
+
+    # Remove from RAG system
+    try:
+        rag_agent.remove_property_document(property_id)
+        print(f"Successfully removed property {property_id} from RAG system")
+    except Exception as e:
+        print(f"Error removing property {property_id} from RAG system: {e}")
+
     # Save to persistent storage
     save_properties(properties_storage)
-    return {"message": "物件が削除されました"}
+
+    return {"message": f"物件「{property_to_delete.get('property_name', 'Unknown')}」が削除されました"}
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8100)
